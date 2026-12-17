@@ -1,0 +1,7 @@
+# Nunca subir segredos
+.env
+*.key
+*.pem
+botoes.env
+clientes.json
+telegram.txt

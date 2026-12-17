@@ -1,0 +1,130 @@
+#!/var/ossec/framework/python/bin/python3
+# Sentinela piloto: manda alertas do Wazuh para o Telegram em portugues simples.
+# Uso pelo Wazuh: custom-telegram <arquivo_alerta> <chat_id> <hook_url>
+# O token do bot fica so no hook_url, dentro do ossec.conf da VM. Nunca no Git.
+import ipaddress
+import json
+import os
+import ssl
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# Regras comuns traduzidas para quem nao e tecnico.
+FRASES = {
+    "60204": "Alguém errou a senha do computador várias vezes seguidas. Pode ser uma tentativa de invasão.",
+    "100200": "Alguém errou a senha do Windows pelo menos 6 vezes em 2 minutos neste computador.",
+    "60109": "Uma conta de usuário nova foi criada ou ativada no computador.",
+    "5712": "Alguém está tentando adivinhar a senha de acesso remoto (SSH).",
+    "5763": "Alguém está tentando adivinhar a senha de acesso remoto (SSH).",
+}
+
+
+BRASILIA = timezone(timedelta(hours=-3))  # Brasil sem horario de verao desde 2019
+
+
+def hora_de_brasilia(ts):
+    try:
+        dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%f%z")
+        return dt.astimezone(BRASILIA).strftime("%d/%m/%Y %H:%M") + " (Brasília)"
+    except (ValueError, TypeError):
+        return ts[:19].replace("T", " ")
+
+
+def nivel_em_palavras(nivel):
+    if nivel >= 12:
+        return "🔴 URGENTE"
+    if nivel >= 10:
+        return "🟠 Importante"
+    return "🟡 Atenção"
+
+
+def montar_mensagem(alerta):
+    regra = alerta.get("rule", {})
+    nivel = int(regra.get("level", 0))
+    rid = str(regra.get("id", ""))
+    agente = alerta.get("agent", {}).get("name", "computador")
+    quando = hora_de_brasilia(alerta.get("timestamp", ""))
+    frase = FRASES.get(rid, regra.get("description", "Evento de segurança."))
+    linhas = [
+        f"{nivel_em_palavras(nivel)} | Sentinela",
+        f"Computador: {agente}",
+        f"O que aconteceu: {frase}",
+    ]
+    if quando:
+        linhas.append(f"Quando: {quando}")
+    ip = ip_de_origem(alerta)
+    if ip:
+        linhas.append(f"De onde veio: {ip}")
+        linhas.append("Nada foi bloqueado sozinho. Quer bloquear esse endereço neste computador?")
+    else:
+        linhas.append("Nenhuma ação foi feita sozinha. Se não foi você, avise o Sentinela.")
+    return "\n".join(linhas)
+
+
+# Enderecos que nunca recebem botao de bloqueio (o proprio PC, a VM do Wazuh, a rede da casa).
+PROTEGIDOS = {"192.168.56.1", "192.168.56.10"}
+
+
+def ip_de_origem(alerta):
+    dados = alerta.get("data", {})
+    bruto = dados.get("srcip") or dados.get("win", {}).get("eventdata", {}).get("ipAddress")
+    try:
+        ip = ipaddress.ip_address(str(bruto).strip())
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or str(ip) in PROTEGIDOS:
+        return None
+    return str(ip)
+
+
+def botoes(alerta):
+    ip = ip_de_origem(alerta)
+    agente = str(alerta.get("agent", {}).get("id", ""))
+    if not ip or not agente.isdigit() or agente == "000":
+        return None
+    return json.dumps({"inline_keyboard": [[
+        {"text": "✅ Bloquear", "callback_data": f"b|{agente}|{ip}"},
+        {"text": "❌ Ignorar", "callback_data": f"i|{agente}|{ip}"},
+    ]]})
+
+
+def main():
+    arquivo, chat_id, hook_url = sys.argv[1], sys.argv[2], sys.argv[3]
+    with open(arquivo, encoding="utf-8") as f:
+        alerta = json.load(f)
+    texto = montar_mensagem(alerta)
+    teclado = botoes(alerta)
+    # O Python embutido do Wazuh nao acha os certificados do Ubuntu sozinho:
+    # usamos a lista do sistema (a verificacao continua ligada).
+    ca = "/etc/ssl/certs/ca-certificates.crt"
+    ctx = ssl.create_default_context(cafile=ca if os.path.exists(ca) else None)
+    for chat, copia in destinatarios(str(alerta.get("agent", {}).get("id", "")), int(chat_id)):
+        campos = {"chat_id": chat, "text": ("📋 Cópia para o administrador\n" + texto) if copia else texto}
+        if teclado:
+            campos["reply_markup"] = teclado
+        req = urllib.request.Request(hook_url, data=urllib.parse.urlencode(campos).encode(), method="POST")
+        with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
+            r.read()
+
+
+# Quem e dono de cada computador (gravado pelo servico sentinela-botoes quando o
+# administrador aprova um testador). Sem dono: so o administrador recebe.
+CLIENTES = "/var/lib/sentinela/clientes.json"
+
+
+def destinatarios(agente, admin):
+    """[(chat, e_copia)]: o dono do computador e, se for outra pessoa, uma copia para o admin."""
+    try:
+        with open(CLIENTES, encoding="utf-8") as f:
+            dono = json.load(f).get("agentes", {}).get(agente, {}).get("chat")
+    except (OSError, ValueError):
+        dono = None
+    if not dono or int(dono) == admin:
+        return [(admin, False)]
+    return [(int(dono), False), (admin, True)]
+
+
+if __name__ == "__main__":
+    main()

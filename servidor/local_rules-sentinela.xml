@@ -1,0 +1,10 @@
+<!-- Sentinela piloto: acrescentar em /var/ossec/etc/rules/local_rules.xml do manager.
+     A regra 60204 do Wazuh so junta falhas com o mesmo IP; tentativas no teclado (sem IP) passavam batido. -->
+<group name="sentinela,windows,authentication_failures,">
+  <rule id="100200" level="10" frequency="6" timeframe="120">
+    <if_matched_sid>60122</if_matched_sid>
+    <same_field>win.system.computer</same_field>
+    <description>Sentinela: varias senhas erradas seguidas no mesmo computador Windows</description>
+    <mitre><id>T1110</id></mitre>
+  </rule>
+</group>
